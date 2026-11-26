@@ -1,4 +1,13 @@
-"""增量构建核心：快照、缓存键、对象复用与 GCC 调用。"""
+"""增量构建核心：快照、缓存键、对象复用与 GCC 调用。
+
+支持两种提交：
+
+* 全量（``base_build_id is None``）：请求中的全部文件写入本次私有快照；
+* 增量派生（``base_build_id`` 指向一次 succeeded 构建）：以基准快照为底，
+  未改动文件用硬链接共享基准磁盘内容（inode），只有增改文件写入新内容，
+  删除路径不出现在派生快照中。每个派生构建拥有独立 ``src/`` 目录，
+  因此并发派生互不可见、基准目录永不被写改。
+"""
 
 from __future__ import annotations
 
@@ -13,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .scanner import IncludeResolver, IncludedFile, sha256_file
-from .storage import KeyedLocks, Store, safe_rel_path
+from .storage import KeyedLocks, Store, safe_build_id, safe_rel_path
 
 # 记录结构版本；meta/缓存键算法变化时抬升，避免读到不兼容的旧缓存。
 CACHE_FORMAT_VERSION = 1
@@ -28,9 +37,13 @@ class SourceFile:
 @dataclass
 class BuildRequestSpec:
     files: list[SourceFile]
-    include_dirs: list[str] = field(default_factory=list)
-    cflags: list[str] = field(default_factory=list)
-    program_name: str = "program"
+    # None 表示“请求未提供”：全量按 []/program 处理，增量从基准记录继承。
+    include_dirs: list[str] | None = None
+    cflags: list[str] | None = None
+    program_name: str | None = None
+    # 增量派生参数；base_build_id 为 None 时是全量提交。
+    base_build_id: str | None = None
+    deleted_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -44,7 +57,31 @@ class UnitResult:
 
 
 class BuildError(Exception):
-    """构建失败（校验、编译或链接错误）。"""
+    """构建失败（校验、合成、编译或链接错误）。"""
+
+    error_code = "build_error"
+
+
+class BaseBuildError(BuildError):
+    """增量基准不可用。"""
+
+
+class BaseNotFoundError(BaseBuildError):
+    error_code = "base_not_found"
+
+
+class BaseNotSucceededError(BaseBuildError):
+    error_code = "base_not_succeeded"
+
+
+class BaseSourceMissingError(BaseBuildError):
+    error_code = "base_source_missing"
+
+
+class PathConflictError(BuildError):
+    """合成快照中文件与目录路径冲突。"""
+
+    error_code = "path_conflict"
 
 
 class IncrementalBuilder:
@@ -99,24 +136,126 @@ class IncrementalBuilder:
             "build_id": build_id,
             "status": "running",
             "compiler": self._compiler_signature,
-            "include_dirs": list(spec.include_dirs),
-            "cflags": list(spec.cflags),
-            "program_name": spec.program_name,
+            "include_dirs": list(spec.include_dirs or []),
+            "cflags": list(spec.cflags or []),
+            "program_name": spec.program_name or "program",
             "files": [],
             "units": [],
             "error": None,
+            "error_code": None,
             "download_path": None,
+            "base_build_id": spec.base_build_id,
+            "incremental": bool(spec.base_build_id),
+            "changes": None,
         }
 
+    # ------------------------------------------------------------------ #
+    # 增量基准解析与预检
+    # ------------------------------------------------------------------ #
+    def check_base(self, base_build_id: str) -> tuple[str, dict, Path]:
+        """校验基准构建可用，返回 (安全 id, 基准记录, 基准 src 目录)。
+
+        不可用时抛 BaseBuildError 子类——全部发生在任何编译动作之前。
+        """
+        try:
+            base_id = safe_build_id(base_build_id)
+        except ValueError as exc:
+            raise BaseNotFoundError(str(exc)) from exc
+
+        record_path = self.store.build_record_path(base_id)
+        if not record_path.is_file():
+            raise BaseNotFoundError(
+                f"base build not found: {base_build_id}"
+            )
+        try:
+            base_record = self.store.read_json(record_path)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BaseNotFoundError(
+                f"base build record unreadable: {base_build_id}: {exc}"
+            ) from exc
+
+        if base_record.get("status") != "succeeded":
+            raise BaseNotSucceededError(
+                f"base build {base_id} is {base_record.get('status')!r}, "
+                "only a succeeded build can be used as incremental base"
+            )
+
+        base_src = self.store.build_src_dir(base_id)
+        if not base_src.is_dir():
+            raise BaseSourceMissingError(
+                f"base source snapshot is missing on disk: {base_id}"
+            )
+
+        # 完整性核对：基准记录里的每个文件都必须仍在其不可变快照中。
+        missing: list[str] = []
+        for f in base_record.get("files", []):
+            rel = f.get("path") if isinstance(f, dict) else None
+            if not rel:
+                continue
+            if not (base_src / rel).is_file():
+                missing.append(rel)
+        if missing:
+            shown = ", ".join(missing[:5])
+            more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+            raise BaseSourceMissingError(
+                f"base build {base_id} is missing {len(missing)} source "
+                f"file(s): {shown}{more}"
+            )
+        return base_id, base_record, base_src
+
+    def resolve_incremental_spec(self, spec: BuildRequestSpec) -> dict:
+        """校验基准并把缺省参数补成基准参数；返回基准记录。"""
+        if not spec.base_build_id:
+            return {}
+        base_id, base_record, _ = self.check_base(spec.base_build_id)
+        spec.base_build_id = base_id
+        if spec.include_dirs is None:
+            spec.include_dirs = list(base_record.get("include_dirs", []))
+        if spec.cflags is None:
+            spec.cflags = list(base_record.get("cflags", []))
+        if not spec.program_name:
+            spec.program_name = base_record.get("program_name") or "program"
+        # 全量字段缺省值兜底。
+        spec.include_dirs = list(spec.include_dirs)
+        spec.cflags = list(spec.cflags)
+        spec.program_name = spec.program_name or "program"
+        return base_record
+
+    def fail_before_compile(
+        self, build_id: str, spec: BuildRequestSpec, exc: Exception
+    ) -> dict:
+        """把编译前失败落为 failed 记录并返回。"""
+        record = self._placeholder(build_id, spec)
+        record["status"] = "failed"
+        record["error"] = str(exc)
+        record["error_code"] = getattr(exc, "error_code", "build_error")
+        self._persist(record)
+        return record
+
+    # ------------------------------------------------------------------ #
+    # 主构建流程
+    # ------------------------------------------------------------------ #
     def build_in(self, build_id: str, spec: BuildRequestSpec) -> dict:
         """在指定构建目录中执行构建，全程使用该目录内的源码快照。"""
         record = self._placeholder(build_id, spec)
         self._persist(record)
 
         try:
-            sources = self._stage_sources(build_id, spec)
+            if spec.base_build_id:
+                # 基准缺失/不完整在此抛出，早于任何 GCC 调用。
+                self.resolve_incremental_spec(spec)
+                record["base_build_id"] = spec.base_build_id
+                record["incremental"] = True
+                record["include_dirs"] = list(spec.include_dirs or [])
+                record["cflags"] = list(spec.cflags or [])
+                record["program_name"] = spec.program_name or "program"
+                self._persist(record)
+
+            sources, change_summary = self._stage_sources(build_id, spec)
+            if change_summary is not None:
+                record["changes"] = change_summary
             src_dir = self.store.build_src_dir(build_id)
-            resolver = IncludeResolver(src_dir, spec.include_dirs)
+            resolver = IncludeResolver(src_dir, list(spec.include_dirs or []))
 
             # 每个编译单元独立计算缓存键并尝试复用；线程池提供构建间并发。
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
@@ -139,26 +278,35 @@ class IncrementalBuilder:
             failed = next((u for u in units if u.status == "failed"), None)
             if failed is not None:
                 raise BuildError(
-                    f"compilation failed for {failed.source}: {failed.error}"
+                    f"compilation failed for {failed.source}: {failed.error}",
+                    # 编译错误沿用 build_error 代码（单元内另有 error 明细）。
                 )
 
             self._link(build_id, units, spec)
             record["status"] = "succeeded"
+            record["error_code"] = None
             record["download_path"] = f"/api/builds/{build_id}/download"
         except BuildError as exc:
             record["status"] = "failed"
             record["error"] = str(exc)
+            record["error_code"] = getattr(exc, "error_code", "build_error")
         except Exception as exc:  # 防御：任何意外都落盘为失败，不留 running
             record["status"] = "failed"
             record["error"] = f"internal error: {exc!r}"
+            record["error_code"] = "internal_error"
         finally:
             self._persist(record)
         return record
 
     # ------------------------------------------------------------------ #
-    # 快照
+    # 快照：全量写入 / 增量硬链接派生
     # ------------------------------------------------------------------ #
-    def _stage_sources(self, build_id: str, spec: BuildRequestSpec) -> list[str]:
+    def _stage_sources(
+        self, build_id: str, spec: BuildRequestSpec
+    ) -> tuple[list[str], dict | None]:
+        if spec.base_build_id:
+            return self._derive_snapshot(build_id, spec)
+
         src_dir = self.store.build_src_dir(build_id)
         staged: dict[str, str] = {}
         for sf in spec.files:
@@ -176,7 +324,155 @@ class IncrementalBuilder:
                 sources.append(rel)
         if not sources:
             raise BuildError("no compilable source files (.c/.cc/.cpp/.cxx) submitted")
-        return sorted(sources)
+        return sorted(sources), None
+
+    def _derive_snapshot(
+        self, build_id: str, spec: BuildRequestSpec
+    ) -> tuple[list[str], dict]:
+        """从基准快照 CoW 派生：未改文件硬链接，增改文件写新 inode。"""
+        plan = self._plan_derivation(spec)
+        return self._materialize_derivation(build_id, plan)
+
+    def preflight_incremental(self, spec: BuildRequestSpec) -> None:
+        """提交时同步预检：基准可用 + 参数继承 + 合成冲突校验。
+
+        成功返回 None；基准/合成有问题时抛 BuildError 子类（均在编译前）。
+        """
+        self.resolve_incremental_spec(spec)
+        self._plan_derivation(spec)
+
+    def _plan_derivation(self, spec: BuildRequestSpec) -> dict:
+        """计算合成路径表并做冲突校验；不写派生目录。"""
+        base_id, _, base_src = self.check_base(spec.base_build_id)  # type: ignore[arg-type]
+
+        # 1) 规范化增改集合。
+        changes: dict[str, str] = {}
+        for sf in spec.files:
+            rel = safe_rel_path(sf.path)
+            if rel in changes:
+                raise BuildError(f"duplicate file in submission: {rel}")
+            changes[rel] = sf.content
+
+        deletions: list[str] = []
+        seen_del: set[str] = set()
+        for raw in spec.deleted_paths:
+            rel = safe_rel_path(raw)
+            if rel not in seen_del:
+                seen_del.add(rel)
+                deletions.append(rel)
+
+        # 2) 枚举基准快照中的全部文件（硬链接是普通文件，rglob 可见）。
+        base_files: dict[str, Path] = {}
+        for path in sorted(base_src.rglob("*")):
+            if path.is_file():
+                base_files[path.relative_to(base_src).as_posix()] = path
+
+        def _is_deleted(rel: str) -> bool:
+            for d in deletions:
+                if rel == d or rel.startswith(d + "/"):
+                    return True
+            return False
+
+        # 删除目标是否在基准中存在（精确文件或目录前缀），仅用于记录。
+        deleted_present: list[str] = []
+        deleted_missing: list[str] = []
+        for d in deletions:
+            if d in base_files or any(
+                rel.startswith(d + "/") for rel in base_files
+            ):
+                deleted_present.append(d)
+            else:
+                deleted_missing.append(d)
+
+        # 3) 合成最终路径表：("link", base_abs) 或 ("content", text)。
+        final_files: dict[str, tuple[str, Path | str]] = {}
+        for rel, abs_path in base_files.items():
+            if not _is_deleted(rel):
+                final_files[rel] = ("link", abs_path)
+        for rel, content in changes.items():
+            # 增改覆盖基准同名项：改为 content，落盘时写新 inode。
+            final_files[rel] = ("content", content)
+
+        # 4) 文件/目录冲突纯路径校验，必须在调用 GCC 前失败。
+        all_rels = set(final_files)
+        for rel in sorted(all_rels):
+            parts = rel.split("/")
+            for i in range(1, len(parts)):
+                ancestor = "/".join(parts[:i])
+                if ancestor in all_rels:
+                    raise PathConflictError(
+                        f"path conflict in derived snapshot: {ancestor!r} is a "
+                        f"regular file but must be a directory to hold {rel!r}"
+                    )
+
+        sources = sorted(rel for rel in final_files if self._is_compilable(rel))
+        if not sources:
+            raise BuildError(
+                "no compilable source files (.c/.cc/.cpp/.cxx) in derived snapshot"
+            )
+
+        return {
+            "base_id": base_id,
+            "changes": changes,
+            "deletions": deletions,
+            "deleted_present": deleted_present,
+            "deleted_missing": deleted_missing,
+            "final_files": final_files,
+            "sources": sources,
+        }
+
+    def _materialize_derivation(
+        self, build_id: str, plan: dict
+    ) -> tuple[list[str], dict]:
+        dst_src = self.store.build_src_dir(build_id)
+        dst_src.mkdir(parents=True, exist_ok=True)
+        final_files: dict[str, tuple[str, Path | str]] = plan["final_files"]
+
+        # 5) 物化派生快照：未改文件建硬链接，增改文件写新 inode。
+        linked_from_base = 0
+        copied_from_base = 0
+        for rel in sorted(final_files):
+            kind, value = final_files[rel]
+            dst = dst_src / rel
+            # 父目录冲突已在 _plan_derivation 拦截；OS 异常也转成 BuildError。
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+            except (FileExistsError, NotADirectoryError) as exc:
+                raise PathConflictError(
+                    f"cannot create directory for {rel!r}: {exc}"
+                ) from exc
+
+            if kind == "link":
+                src_abs = value
+                assert isinstance(src_abs, Path)
+                try:
+                    if dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                    os.link(src_abs, dst)
+                    linked_from_base += 1
+                except OSError:
+                    # 跨文件系统等极端情况下退化为拷贝（仍得到独立快照）。
+                    shutil.copy2(src_abs, dst)
+                    copied_from_base += 1
+            else:
+                # 关键：若目标已作为基准硬链接存在，必须先摘除目录项，
+                # 绝不能原地 truncate/write，否则会改写共享 inode、污染基准。
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                tmp = dst.with_name(dst.name + ".patch-tmp")
+                tmp.write_text(value, encoding="utf-8")  # type: ignore[arg-type]
+                os.replace(tmp, dst)
+
+        summary = {
+            "base_build_id": plan["base_id"],
+            "added_or_modified": sorted(plan["changes"]),
+            "deleted": plan["deletions"],
+            "deleted_present": plan["deleted_present"],
+            "deleted_missing": plan["deleted_missing"],
+            "linked_from_base": linked_from_base,
+            "copied_from_base": copied_from_base,
+        }
+        return list(plan["sources"]), summary
 
     @staticmethod
     def _is_compilable(rel: str) -> bool:
@@ -233,8 +529,8 @@ class IncrementalBuilder:
                 "source": src_rel,
                 "source_sha256": source_hash,
                 "compiler": self._compiler_signature,
-                "include_dirs": list(spec.include_dirs),
-                "cflags": list(spec.cflags),
+                "include_dirs": list(spec.include_dirs or []),
+                "cflags": list(spec.cflags or []),
                 "headers": [
                     {"path": h.rel_path, "sha256": h.sha256} for h in headers
                 ],
@@ -262,9 +558,10 @@ class IncrementalBuilder:
             "source_path": src_rel,
             "source_sha256": source_hash,
             # 头文件按“解析后的工程路径 + 内容哈希”入键：
-            # include 目录顺序变化、同名头抢先命中都会改变该列表。
-            "include_dirs": list(spec.include_dirs),
-            "cflags": list(spec.cflags),
+            # include 目录顺序变化、同名头抢先命中、删除抢先头后重新解析，
+            # 都会改变该列表。派生快照与全量快照内容逐字一致时键完全相同。
+            "include_dirs": list(spec.include_dirs or []),
+            "cflags": list(spec.cflags or []),
             "headers": [[h.rel_path, h.sha256] for h in headers],
         }
         blob = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -278,9 +575,9 @@ class IncrementalBuilder:
         spec: BuildRequestSpec,
     ) -> list[str]:
         cmd = [self.compiler, "-c", str(src_abs), "-o", str(out_obj)]
-        for inc in spec.include_dirs:
+        for inc in spec.include_dirs or []:
             cmd += ["-I", str(src_dir / inc)]
-        cmd += list(spec.cflags)
+        cmd += list(spec.cflags or [])
         return cmd
 
     # ------------------------------------------------------------------ #
@@ -309,7 +606,7 @@ class IncrementalBuilder:
     def _link(
         self, build_id: str, units: list[UnitResult], spec: BuildRequestSpec
     ) -> None:
-        objects = [Path(u.object_path) for u in units]
+        objects = [Path(u.object_path) for u in units]  # type: ignore[arg-type]
         program = self.store.build_program_path(build_id)
         cmd = [self.compiler, *[str(o) for o in objects], "-o", str(program)]
         proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -339,12 +636,14 @@ class IncrementalBuilder:
             if self._is_compilable(path):
                 u = by_source.get(path)
                 status = u.status if u else "unknown"
+                kind = "source"
             else:
                 status = "recompiled" if header_affected.get(path) else "reused"
+                kind = "header"
             statuses.append(
                 {
                     "path": path,
-                    "kind": "source" if self._is_compilable(path) else "header",
+                    "kind": kind,
                     "status": status,
                 }
             )

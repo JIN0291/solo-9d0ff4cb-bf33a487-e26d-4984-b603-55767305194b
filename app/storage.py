@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,19 @@ def safe_rel_path(raw: str) -> str:
     if normalized in (".", ".."):
         raise ValueError(f"invalid path: {raw}")
     return normalized
+
+
+# 构建号是 uuid4().hex；放宽到常见安全字符集，同时杜绝任何路径分隔/穿越。
+_BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def safe_build_id(raw: str) -> str:
+    """校验外部传入的构建号是单个安全路径段。"""
+    if not isinstance(raw, str) or not _BUILD_ID_RE.match(raw):
+        raise ValueError(f"invalid build id: {raw!r}")
+    if raw in (".", ".."):
+        raise ValueError(f"invalid build id: {raw!r}")
+    return raw
 
 
 class Store:
